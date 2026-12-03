@@ -974,6 +974,109 @@ func testAPIGetObjectWithPartNumberHandler(obj ObjectLayer, instanceType, bucket
 	}
 }
 
+func TestAPIUnsignedChecksumTrailer(t *testing.T) {
+	// Match the multipart query parameters before the generic PUT route.
+	ExecObjectLayerAPITest(t, testAPIUnsignedChecksumTrailer, []string{"PutObjectPart", "PutObject"})
+}
+
+func testAPIUnsignedChecksumTrailer(obj ObjectLayer, instanceType, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
+	const (
+		body       = "4\r\n1234\r\n5\r\n56789\r\n0\r\nx-amz-checksum-crc64nvme:rosUhgp5mIg=\r\n\r\n"
+		emptyBody  = "0\r\nx-amz-checksum-crc64nvme:AAAAAAAAAAA=\r\n\r\n"
+		badCRCBody = "4\r\n1234\r\n5\r\n56789\r\n0\r\nx-amz-checksum-crc64nvme:AAAAAAAAAAA=\r\n\r\n"
+	)
+	tests := []struct {
+		name, body, decodedLength string
+		invalidSignature          bool
+		want                      APIErrorCode
+	}{
+		{name: "valid", body: body, decodedLength: "9"},
+		{name: "empty", body: emptyBody, decodedLength: "0"},
+		{name: "checksum mismatch", body: badCRCBody, decodedLength: "9", want: ErrBadDigest},
+		{name: "empty with wrong checksum", body: emptyBody[:3] + body[strings.Index(body, "x-amz-checksum"):], decodedLength: "0", want: ErrBadDigest},
+		{name: "missing trailer", body: body[:strings.Index(body, "x-amz-checksum")], decodedLength: "9", want: ErrIncompleteBody},
+		{name: "extra data", body: body, decodedLength: "8", want: ErrInvalidRequest},
+		{name: "short data", body: body, decodedLength: "10", want: ErrIncompleteBody},
+		{name: "invalid signature", body: body, decodedLength: "9", invalidSignature: true, want: ErrSignatureDoesNotMatch},
+	}
+	ctx := context.Background()
+	for _, multipart := range []bool{false, true} {
+		for i, tc := range tests {
+			t.Run(fmt.Sprintf("%s/multipart=%t/%s", instanceType, multipart, tc.name), func(t *testing.T) {
+				object := fmt.Sprintf("trailer-%t-%d", multipart, i)
+				reqURL := getPutObjectURL("", bucket, object)
+				var uploadID string
+				if multipart {
+					var err error
+					uploadID, err = obj.NewMultipartUpload(ctx, bucket, object, ObjectOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					reqURL = getPutObjectPartURL("", bucket, object, uploadID, "1")
+				}
+				secret := creds.SecretKey
+				if tc.invalidSignature {
+					secret += "-invalid"
+				}
+				// Build the request directly to avoid adding a Content-MD5 of the encoded body.
+				req, err := http.NewRequest(http.MethodPut, reqURL, strings.NewReader(tc.body))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set(xhttp.AmzContentSha256, "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+				req.Header.Set(xhttp.AmzDecodedContentLength, tc.decodedLength)
+				req.Header.Set(xhttp.ContentEncoding, "aws-chunked")
+				req.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc64nvme")
+				if err := signRequestV4(req, creds.AccessKey, secret); err != nil {
+					t.Fatal(err)
+				}
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if tc.want != ErrNone {
+					want := getAPIError(tc.want)
+					var response APIErrorResponse
+					if err := xml.Unmarshal(rec.Body.Bytes(), &response); err != nil || rec.Code != want.HTTPStatusCode || response.Code != want.Code {
+						t.Errorf("got status %d and body %q, want status %d and code %s", rec.Code, rec.Body, want.HTTPStatusCode, want.Code)
+					}
+					if multipart {
+						parts, err := obj.ListObjectParts(ctx, bucket, object, uploadID, 0, 10, ObjectOptions{})
+						if err != nil || len(parts.Parts) != 0 {
+							t.Fatalf("failed request published a part: %+v, %v", parts.Parts, err)
+						}
+					} else if _, err := obj.GetObjectInfo(ctx, bucket, object, ObjectOptions{}); !isErrObjectNotFound(err) {
+						t.Fatalf("failed request should leave no object, got %v", err)
+					}
+					return
+				}
+				if rec.Code != http.StatusOK {
+					t.Fatalf("got status %d and body %q, want 200", rec.Code, rec.Body)
+				}
+				wantData, wantChecksum := "123456789", "rosUhgp5mIg="
+				if tc.decodedLength == "0" {
+					wantData, wantChecksum = "", "AAAAAAAAAAA="
+				}
+				if got := rec.Header().Get("X-Amz-Checksum-Crc64nvme"); got != wantChecksum {
+					t.Errorf("got checksum %q, want %q", got, wantChecksum)
+				}
+				if multipart {
+					_, err = obj.CompleteMultipartUpload(ctx, bucket, object, uploadID, []CompletePart{{PartNumber: 1, ETag: rec.Header()[xhttp.ETag][0]}}, ObjectOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				reader, err := obj.GetObjectNInfo(ctx, bucket, object, nil, nil, readLock, ObjectOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reader.Close()
+				if got, err := io.ReadAll(reader); err != nil || string(got) != wantData {
+					t.Fatalf("got data %q, %v, want %q", got, err, wantData)
+				}
+			})
+		}
+	}
+}
+
 // Wrapper for calling PutObject API handler tests using streaming signature v4 for both Erasure multiple disks and FS single drive setup.
 func TestAPIPutObjectStreamSigV4Handler(t *testing.T) {
 	defer DetectTestLeak(t)()

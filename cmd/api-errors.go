@@ -1794,6 +1794,10 @@ func toAPIErrorCode(ctx context.Context, err error) (apiErr APIErrorCode) {
 		apiErr = ErrAdminNoSuchPolicy
 	case errSignatureMismatch:
 		apiErr = ErrSignatureDoesNotMatch
+	case errInvalidUnsignedTrailer:
+		apiErr = ErrInvalidRequest
+	case errCRC64NVMEChecksumMismatch:
+		apiErr = ErrBadDigest
 	case errInvalidRange:
 		apiErr = ErrInvalidRange
 	case errDataTooLarge:
@@ -2043,6 +2047,9 @@ func toAPIError(ctx context.Context, err error) APIError {
 	}
 
 	var apiErr = errorCodes.ToAPIErr(toAPIErrorCode(ctx, err))
+	if err == errCRC64NVMEChecksumMismatch && apiErr.Code == "BadDigest" {
+		apiErr.Description = "The CRC64NVME checksum you specified did not match what we received."
+	}
 	e, ok := err.(dns.ErrInvalidBucketName)
 	if ok {
 		code := toAPIErrorCode(ctx, e)
