@@ -1459,7 +1459,15 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	/// if Content-Length is unknown/missing, deny the request
 	size := r.ContentLength
 	rAuthType := getRequestAuthType(r)
-	if rAuthType == authTypeStreamingSigned {
+	hasUnsignedTrailer := r.Header.Get(xhttp.AmzContentSha256) == streamingUnsignedTrailer
+	if hasUnsignedTrailer {
+		var s3Err APIErrorCode
+		size, s3Err = decodedUnsignedTrailerSize(r, rAuthType)
+		if s3Err != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL, guessIsBrowserReq(r))
+			return
+		}
+	} else if rAuthType == authTypeStreamingSigned {
 		if sizeStr, ok := r.Header[xhttp.AmzDecodedContentLength]; ok {
 			if sizeStr[0] == "" {
 				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMissingContentLength), r.URL, guessIsBrowserReq(r))
@@ -1537,7 +1545,13 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Err), r.URL, guessIsBrowserReq(r))
 			return
 		}
-		if !skipContentSha256Cksum(r) {
+		if hasUnsignedTrailer {
+			reader, err = newUnsignedTrailerReader(r, size)
+			if err != nil {
+				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
+				return
+			}
+		} else if !skipContentSha256Cksum(r) {
 			sha256hex = getContentSha256Cksum(r, serviceS3)
 		}
 	}
@@ -1697,6 +1711,9 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 		scheduleReplication(ctx, objInfo.Clone(), objectAPI, sync, replication.ObjectReplicationType)
 	}
 	setPutObjHeaders(w, objInfo, false)
+	if hasUnsignedTrailer {
+		w.Header().Set(amzChecksumCRC64NVME, r.Trailer.Get(amzChecksumCRC64NVME))
+	}
 
 	writeSuccessResponseHeadersOnly(w)
 
@@ -2520,7 +2537,15 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 
 	rAuthType := getRequestAuthType(r)
 	// For auth type streaming signature, we need to gather a different content length.
-	if rAuthType == authTypeStreamingSigned {
+	hasUnsignedTrailer := r.Header.Get(xhttp.AmzContentSha256) == streamingUnsignedTrailer
+	if hasUnsignedTrailer {
+		var s3Error APIErrorCode
+		size, s3Error = decodedUnsignedTrailerSize(r, rAuthType)
+		if s3Error != ErrNone {
+			writeErrorResponse(ctx, w, errorCodes.ToAPIErr(s3Error), r.URL, guessIsBrowserReq(r))
+			return
+		}
+	} else if rAuthType == authTypeStreamingSigned {
 		if sizeStr, ok := r.Header[xhttp.AmzDecodedContentLength]; ok {
 			if sizeStr[0] == "" {
 				writeErrorResponse(ctx, w, errorCodes.ToAPIErr(ErrMissingContentLength), r.URL, guessIsBrowserReq(r))
@@ -2589,7 +2614,13 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 			return
 		}
 
-		if !skipContentSha256Cksum(r) {
+		if hasUnsignedTrailer {
+			reader, err = newUnsignedTrailerReader(r, size)
+			if err != nil {
+				writeErrorResponse(ctx, w, toAPIError(ctx, err), r.URL, guessIsBrowserReq(r))
+				return
+			}
+		} else if !skipContentSha256Cksum(r) {
 			sha256hex = getContentSha256Cksum(r, serviceS3)
 		}
 	}
@@ -2735,6 +2766,9 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 	// clients expect the ETag header key to be literally "ETag" - not "Etag" (case-sensitive).
 	// Therefore, we have to set the ETag directly as map entry.
 	w.Header()[xhttp.ETag] = []string{"\"" + etag + "\""}
+	if hasUnsignedTrailer {
+		w.Header().Set(amzChecksumCRC64NVME, r.Trailer.Get(amzChecksumCRC64NVME))
+	}
 
 	writeSuccessResponseHeadersOnly(w)
 }
