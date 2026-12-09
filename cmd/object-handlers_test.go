@@ -980,30 +980,48 @@ func TestAPIUnsignedChecksumTrailer(t *testing.T) {
 }
 
 func testAPIUnsignedChecksumTrailer(obj ObjectLayer, instanceType, bucket string, router http.Handler, creds auth.Credentials, t *testing.T) {
-	const (
-		body       = "4\r\n1234\r\n5\r\n56789\r\n0\r\nx-amz-checksum-crc64nvme:rosUhgp5mIg=\r\n\r\n"
-		emptyBody  = "0\r\nx-amz-checksum-crc64nvme:AAAAAAAAAAA=\r\n\r\n"
-		badCRCBody = "4\r\n1234\r\n5\r\n56789\r\n0\r\nx-amz-checksum-crc64nvme:AAAAAAAAAAA=\r\n\r\n"
+	// Check values of "123456789", "" and the large payload below for every
+	// algorithm SDKs may declare in X-Amz-Trailer.
+	for _, alg := range []struct {
+		trailer, sum, emptySum, largeSum string
+	}{
+		{"x-amz-checksum-crc64nvme", "rosUhgp5mIg=", "AAAAAAAAAAA=", "B99AURRbH0o="},
+		{"x-amz-checksum-crc32", "y/Q5Jg==", "AAAAAA==", "Z97Kcw=="},
+		{"x-amz-checksum-crc32c", "4waSgw==", "AAAAAA==", "emoRQA=="},
+		{"x-amz-checksum-sha1", "98O8HYCOBHMq32eZZczDTKeuNEE=", "2jmj7l5rSw0yVb/vlWAYkK/YBwk=", "acsimQWBvh2922H67SyxdQppG4s="},
+		{"x-amz-checksum-sha256", "FeKw08M4keuw8e9gnsQZQgwg4yDOlMZfvIwzEkSOsiU=", "47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=", "uPBoTgKikC4ruh/CvPN+4379gY7WlD+nf6p1gNoKG/w="},
+	} {
+		testAPIUnsignedChecksumTrailerAlgorithm(obj, instanceType, bucket, router, creds, t, alg.trailer, alg.sum, alg.emptySum, alg.largeSum)
+	}
+}
+
+func testAPIUnsignedChecksumTrailerAlgorithm(obj ObjectLayer, instanceType, bucket string, router http.Handler, creds auth.Credentials, t *testing.T,
+	trailer, checksum, emptyChecksum, largeChecksum string) {
+	var (
+		body       = "4\r\n1234\r\n5\r\n56789\r\n0\r\n" + trailer + ":" + checksum + "\r\n\r\n"
+		emptyBody  = "0\r\n" + trailer + ":" + emptyChecksum + "\r\n\r\n"
+		badCRCBody = "4\r\n1234\r\n5\r\n56789\r\n0\r\n" + trailer + ":" + emptyChecksum + "\r\n\r\n"
 	)
 	// Two full erasure blocks force both backends to read more than once.
 	firstChunk := strings.Repeat("a", 1<<20)
 	secondChunk := strings.Repeat("b", 1<<20)
 	largePayload := firstChunk + secondChunk
-	const largeChecksum = "B99AURRbH0o="
 	encodeLargeBody := func(prefix string) string {
-		return fmt.Sprintf("%x\r\n%s\r\n%x\r\n%s\r\n0\r\nx-amz-checksum-crc64nvme:%s\r\n\r\n",
-			len(prefix), prefix, len(secondChunk), secondChunk, largeChecksum)
+		return fmt.Sprintf("%x\r\n%s\r\n%x\r\n%s\r\n0\r\n%s:%s\r\n\r\n",
+			len(prefix), prefix, len(secondChunk), secondChunk, trailer, largeChecksum)
 	}
 	tests := []struct {
 		name, body, decodedLength string
+		declaredTrailer           string
 		invalidSignature          bool
 		want                      APIErrorCode
 		wantData, wantChecksum    string
 		badReplacementBody        string
 	}{
-		{name: "valid", body: body, decodedLength: "9", wantData: "123456789", wantChecksum: "rosUhgp5mIg="},
-		{name: "LF-terminated trailer", body: strings.Replace(body, "mIg=\r\n", "mIg=\n\r\n", 1), decodedLength: "9", wantData: "123456789", wantChecksum: "rosUhgp5mIg="},
-		{name: "empty", body: emptyBody, decodedLength: "0", wantChecksum: "AAAAAAAAAAA="},
+		{name: "valid", body: body, decodedLength: "9", wantData: "123456789", wantChecksum: checksum},
+		{name: "LF-terminated trailer", body: strings.Replace(body, checksum+"\r\n", checksum+"\n\r\n", 1), decodedLength: "9", wantData: "123456789", wantChecksum: checksum},
+		{name: "mixed-case declared trailer", body: body, decodedLength: "9", declaredTrailer: strings.ToUpper(trailer), wantData: "123456789", wantChecksum: checksum},
+		{name: "empty", body: emptyBody, decodedLength: "0", wantChecksum: emptyChecksum},
 		{
 			name:               "multi-buffer replacement with bad checksum",
 			body:               encodeLargeBody(firstChunk),
@@ -1018,12 +1036,14 @@ func testAPIUnsignedChecksumTrailer(obj ObjectLayer, instanceType, bucket string
 		{name: "extra data", body: body, decodedLength: "8", want: ErrInvalidRequest},
 		{name: "short data", body: body, decodedLength: "10", want: ErrIncompleteBody},
 		{name: "invalid signature", body: body, decodedLength: "9", invalidSignature: true, want: ErrSignatureDoesNotMatch},
+		{name: "unsupported trailer", body: body, decodedLength: "9", declaredTrailer: "x-amz-checksum-md5", want: ErrInvalidRequest},
+		{name: "trailer differs from declared", body: body, decodedLength: "9", declaredTrailer: otherChecksumTrailer(trailer), want: ErrInvalidRequest},
 	}
 	ctx := context.Background()
 	for _, multipart := range []bool{false, true} {
 		for i, tc := range tests {
-			t.Run(fmt.Sprintf("%s/multipart=%t/%s", instanceType, multipart, tc.name), func(t *testing.T) {
-				object := fmt.Sprintf("trailer-%t-%d", multipart, i)
+			t.Run(fmt.Sprintf("%s/%s/multipart=%t/%s", instanceType, trailer, multipart, tc.name), func(t *testing.T) {
+				object := fmt.Sprintf("trailer-%s-%t-%d", trailer, multipart, i)
 				reqURL := getPutObjectURL("", bucket, object)
 				var uploadID string
 				if multipart {
@@ -1048,7 +1068,11 @@ func testAPIUnsignedChecksumTrailer(obj ObjectLayer, instanceType, bucket string
 					req.Header.Set(xhttp.AmzContentSha256, "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
 					req.Header.Set(xhttp.AmzDecodedContentLength, tc.decodedLength)
 					req.Header.Set(xhttp.ContentEncoding, "aws-chunked")
-					req.Header.Set("X-Amz-Trailer", "x-amz-checksum-crc64nvme")
+					declared := trailer
+					if tc.declaredTrailer != "" {
+						declared = tc.declaredTrailer
+					}
+					req.Header.Set("X-Amz-Trailer", declared)
 					if err := signRequestV4(req, creds.AccessKey, secret); err != nil {
 						t.Fatal(err)
 					}
@@ -1080,7 +1104,7 @@ func testAPIUnsignedChecksumTrailer(obj ObjectLayer, instanceType, bucket string
 				if rec.Code != http.StatusOK {
 					t.Fatalf("got status %d and body %q, want 200", rec.Code, rec.Body)
 				}
-				if got := rec.Header().Get("X-Amz-Checksum-Crc64nvme"); got != tc.wantChecksum {
+				if got := rec.Header().Get(trailer); got != tc.wantChecksum {
 					t.Fatalf("got checksum %q, want %q", got, tc.wantChecksum)
 				}
 				etags := rec.Header()[xhttp.ETag]
@@ -1115,6 +1139,14 @@ func testAPIUnsignedChecksumTrailer(obj ObjectLayer, instanceType, bucket string
 			})
 		}
 	}
+}
+
+// otherChecksumTrailer returns a supported trailer name other than trailer.
+func otherChecksumTrailer(trailer string) string {
+	if trailer == "x-amz-checksum-sha256" {
+		return "x-amz-checksum-crc32"
+	}
+	return "x-amz-checksum-sha256"
 }
 
 // Wrapper for calling PutObject API handler tests using streaming signature v4 for both Erasure multiple disks and FS single drive setup.
