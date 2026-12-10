@@ -1712,7 +1712,7 @@ func (api objectAPIHandlers) PutObjectHandler(w http.ResponseWriter, r *http.Req
 	}
 	setPutObjHeaders(w, objInfo, false)
 	if hasUnsignedTrailer {
-		w.Header().Set(amzChecksumCRC64NVME, r.Trailer.Get(amzChecksumCRC64NVME))
+		setUnsignedTrailerChecksum(w, r)
 	}
 
 	writeSuccessResponseHeadersOnly(w)
@@ -2767,7 +2767,7 @@ func (api objectAPIHandlers) PutObjectPartHandler(w http.ResponseWriter, r *http
 	// Therefore, we have to set the ETag directly as map entry.
 	w.Header()[xhttp.ETag] = []string{"\"" + etag + "\""}
 	if hasUnsignedTrailer {
-		w.Header().Set(amzChecksumCRC64NVME, r.Trailer.Get(amzChecksumCRC64NVME))
+		setUnsignedTrailerChecksum(w, r)
 	}
 
 	writeSuccessResponseHeadersOnly(w)

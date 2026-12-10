@@ -16,9 +16,13 @@ package cmd
 
 import (
 	"bufio"
+	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"hash"
+	"hash/crc32"
 	"hash/crc64"
 	"io"
 	"net/http"
@@ -32,21 +36,67 @@ import (
 const (
 	streamingUnsignedTrailer = "STREAMING-UNSIGNED-PAYLOAD-TRAILER"
 	amzTrailer               = "X-Amz-Trailer"
+	amzChecksumCRC32         = "X-Amz-Checksum-Crc32"
+	amzChecksumCRC32C        = "X-Amz-Checksum-Crc32c"
 	amzChecksumCRC64NVME     = "X-Amz-Checksum-Crc64nvme"
+	amzChecksumSHA1          = "X-Amz-Checksum-Sha1"
+	amzChecksumSHA256        = "X-Amz-Checksum-Sha256"
 )
 
 var (
-	crc64NVMETable               = crc64.MakeTable(0x9a6c9329ac4bc9b5) // Reflected CRC-64/NVME polynomial.
-	errInvalidUnsignedTrailer    = errors.New("invalid aws-chunked body or trailer")
-	errCRC64NVMEChecksumMismatch = errors.New("CRC64NVME checksum mismatch")
+	crc32CastagnoliTable      = crc32.MakeTable(crc32.Castagnoli)
+	crc64NVMETable            = crc64.MakeTable(0x9a6c9329ac4bc9b5) // Reflected CRC-64/NVME polynomial.
+	errInvalidUnsignedTrailer = errors.New("invalid aws-chunked body or trailer")
 )
+
+// trailerChecksum is one flexible-checksum algorithm an SDK may declare in X-Amz-Trailer.
+type trailerChecksum struct {
+	name    string // Algorithm name as S3 spells it in error messages.
+	newHash func() hash.Hash
+}
+
+// trailerChecksums is keyed by the canonical trailer header name. The digest is
+// sent base64-encoded; hash/crc32 and hash/crc64 sum in big-endian order as S3 expects.
+var trailerChecksums = map[string]trailerChecksum{
+	amzChecksumCRC32:     {"CRC32", func() hash.Hash { return crc32.NewIEEE() }},
+	amzChecksumCRC32C:    {"CRC32C", func() hash.Hash { return crc32.New(crc32CastagnoliTable) }},
+	amzChecksumCRC64NVME: {"CRC64NVME", func() hash.Hash { return crc64.New(crc64NVMETable) }},
+	amzChecksumSHA1:      {"SHA1", sha1.New},
+	amzChecksumSHA256:    {"SHA256", sha256.New},
+}
+
+// trailerChecksumMismatch reports a trailer value that does not match the payload.
+type trailerChecksumMismatch struct {
+	algorithm string
+}
+
+func (e trailerChecksumMismatch) Error() string {
+	return fmt.Sprintf("%s checksum mismatch", e.algorithm)
+}
+
+// unsignedTrailerName returns the canonical name of the checksum trailer the
+// request declares, or "" when it declares none or one we cannot verify.
+func unsignedTrailerName(req *http.Request) string {
+	name := http.CanonicalHeaderKey(strings.TrimSpace(req.Header.Get(amzTrailer)))
+	if _, ok := trailerChecksums[name]; !ok {
+		return ""
+	}
+	return name
+}
+
+// setUnsignedTrailerChecksum echoes the verified trailer checksum in the response.
+func setUnsignedTrailerChecksum(w http.ResponseWriter, req *http.Request) {
+	if name := unsignedTrailerName(req); name != "" {
+		w.Header().Set(name, req.Trailer.Get(name))
+	}
+}
 
 func decodedUnsignedTrailerSize(req *http.Request, auth authType) (int64, APIErrorCode) {
 	// Both the permission check and signature verification use header-based SigV4.
 	if auth != authTypeSigned || isRequestPresignedSignatureV4(req) {
 		return 0, ErrAccessDenied
 	}
-	if !strings.EqualFold(req.Header.Get(amzTrailer), amzChecksumCRC64NVME) {
+	if unsignedTrailerName(req) == "" {
 		return 0, ErrInvalidRequest
 	}
 	value := req.Header.Get(xhttp.AmzDecodedContentLength)
@@ -129,27 +179,36 @@ func unsignedChunkedReadError(err error) error {
 	return errInvalidUnsignedTrailer
 }
 
-type crc64TrailerReader struct {
+type checksumTrailerReader struct {
 	source    io.Reader
 	trailer   http.Header
-	sum       hash.Hash64
+	name      string
+	algorithm string
+	sum       hash.Hash
 	remaining int64
 	err       error
 }
 
 func newUnsignedTrailerReader(req *http.Request, size int64) (io.Reader, error) {
+	name := unsignedTrailerName(req)
+	checksum, ok := trailerChecksums[name]
+	if !ok {
+		return nil, errInvalidUnsignedTrailer
+	}
 	body := bufio.NewReader(req.Body)
 	req.Trailer = make(http.Header, 1)
 	decoded := &unsignedChunkedReader{
 		chunks:      httputil.NewChunkedReader(body),
 		body:        body,
 		trailer:     req.Trailer,
-		trailerName: amzChecksumCRC64NVME,
+		trailerName: name,
 	}
-	verified := &crc64TrailerReader{
+	verified := &checksumTrailerReader{
 		source:    decoded,
 		trailer:   req.Trailer,
-		sum:       crc64.New(crc64NVMETable),
+		name:      name,
+		algorithm: checksum.name,
+		sum:       checksum.newHash(),
 		remaining: size,
 	}
 	if size == 0 {
@@ -161,7 +220,7 @@ func newUnsignedTrailerReader(req *http.Request, size int64) (io.Reader, error) 
 	return verified, nil
 }
 
-func (r *crc64TrailerReader) Read(p []byte) (int, error) {
+func (r *checksumTrailerReader) Read(p []byte) (int, error) {
 	if r.err != nil {
 		return 0, r.err
 	}
@@ -192,15 +251,15 @@ func (r *crc64TrailerReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (r *crc64TrailerReader) verifyTrailer() error {
+func (r *checksumTrailerReader) verifyTrailer() error {
 	var extra [1]byte
 	if n, err := io.ReadFull(r.source, extra[:]); n != 0 {
 		return errInvalidUnsignedTrailer
 	} else if err != io.EOF {
 		return err
 	}
-	if r.trailer.Get(amzChecksumCRC64NVME) != base64.StdEncoding.EncodeToString(r.sum.Sum(nil)) {
-		return errCRC64NVMEChecksumMismatch
+	if r.trailer.Get(r.name) != base64.StdEncoding.EncodeToString(r.sum.Sum(nil)) {
+		return trailerChecksumMismatch{algorithm: r.algorithm}
 	}
 	return nil
 }
