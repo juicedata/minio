@@ -433,16 +433,35 @@ func (l Config) MatchesGroup(name string) bool {
 	return false
 }
 
+// go-ldap compares attribute types case-insensitively but values exactly.
+// Normalize common case-insensitive naming attributes for search-base checks.
+func parseSearchDN(name string) (*ldap.DN, error) {
+	dn, err := ldap.ParseDN(name)
+	if err != nil {
+		return nil, err
+	}
+	for _, rdn := range dn.RDNs {
+		for _, attr := range rdn.Attributes {
+			switch strings.ToLower(attr.Type) {
+			case "cn", "ou", "o", "dc", "uid":
+				attr.Value = strings.ToLower(attr.Value)
+			}
+		}
+	}
+	return dn, nil
+}
+
 func matchesBaseDN(name, base string) bool {
 	if base == "" {
 		return false
 	}
-	dn, err := ldap.ParseDN(name)
+	dn, err := parseSearchDN(name)
 	if err != nil {
 		return false
 	}
-	parent, err := ldap.ParseDN(base)
-	return err == nil && parent.AncestorOf(dn)
+	parent, err := parseSearchDN(base)
+	// ScopeWholeSubtree includes the base entry itself.
+	return err == nil && (parent.Equal(dn) || parent.AncestorOf(dn))
 }
 
 // GetExpiryDuration - return parsed expiry duration.

@@ -37,11 +37,15 @@ import (
 	humanize "github.com/dustin/go-humanize"
 	jwtgo "github.com/golang-jwt/jwt/v4"
 	"github.com/minio/minio/cmd/config/identity/ldap"
+	"github.com/minio/minio/cmd/config/identity/openid"
+	"github.com/minio/minio/cmd/config/policy/opa"
+	xhttp "github.com/minio/minio/cmd/http"
 	xjwt "github.com/minio/minio/cmd/jwt"
 	"github.com/minio/minio/pkg/auth"
 	"github.com/minio/minio/pkg/hash"
 	iampolicy "github.com/minio/minio/pkg/iam/policy"
 	"github.com/minio/minio/pkg/madmin"
+	xnet "github.com/minio/minio/pkg/net"
 )
 
 // Implement a dummy flush writer.
@@ -173,20 +177,77 @@ func testLoginWebHandler(obj ObjectLayer, instanceType string, t TestErrHandler)
 	}
 }
 
+func initWebSessionIAM(t *testing.T, enableLDAP bool) *IAMSys {
+	t.Helper()
+	obj, err := NewFSObjectLayer(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldIAM, oldLDAP := globalIAMSys, globalLDAPConfig
+	t.Cleanup(func() {
+		globalIAMSys, globalLDAPConfig = oldIAM, oldLDAP
+		obj.Shutdown(context.Background())
+	})
+	globalLDAPConfig = ldap.Config{Enabled: enableLDAP}
+	sys := NewIAMSys()
+	globalIAMSys = sys
+	sys.InitStore(obj)
+	setDefaultCannedPolicies(sys.iamPolicyDocsMap)
+	close(sys.configLoaded)
+	return sys
+}
+
+type webOpenIDValidator struct{ expiry int64 }
+
+func (webOpenIDValidator) ID() openid.ID { return "jwt" }
+
+func (v webOpenIDValidator) Validate(token, duration string) (map[string]interface{}, error) {
+	return map[string]interface{}{expClaim: v.expiry, "sub": "alice", "policy": "readonly"}, nil
+}
+
+func TestWebHandlerLoginSTS(t *testing.T) {
+	initWebSessionIAM(t, false)
+	config, validators, peers := globalOpenIDConfig, globalOpenIDValidators, globalNotificationSys
+	defer func() {
+		globalOpenIDConfig, globalOpenIDValidators, globalNotificationSys = config, validators, peers
+	}()
+	globalNotificationSys = &NotificationSys{}
+	globalOpenIDConfig = openid.Config{ClaimName: "policy"}
+	globalOpenIDValidators = openid.NewValidators()
+	expiry := UTCNow().Add(30 * time.Second).Unix()
+	if err := globalOpenIDValidators.Add(webOpenIDValidator{expiry}); err != nil {
+		t.Fatal(err)
+	}
+
+	web := webAPIHandlers{}
+	req := httptest.NewRequest(http.MethodPost, "/minio/webrpc", nil)
+	var login LoginRep
+	if err := web.LoginSTS(req, &LoginSTSArgs{Token: "test"}, &login); err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+login.Token)
+	claims, _, err := webRequestAuthenticate(req)
+	if err != nil || claims.Map()["sub"] != "alice" || claims.Map()["policy"] != "readonly" {
+		t.Fatalf("unexpected OpenID browser claims: %v", err)
+	}
+	var reply URLTokenReply
+	if err := web.CreateURLToken(req, &WebGenericArgs{}, &reply); err != nil {
+		t.Fatal(err)
+	}
+	download, _, err := webTokenAuthenticate(reply.Token, webDownload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exp, err := auth.ExpToInt64(download.Map()[expClaim]); err != nil || exp != expiry {
+		t.Errorf("download should respect earlier STS expiry: %d, err=%v", exp, err)
+	}
+}
+
 func TestLDAPWebSession(t *testing.T) {
 	const user = "uid=alice,ou=people,dc=example"
 	const group = "cn=team,ou=groups,dc=example"
 
-	oldIAM, oldLDAP := globalIAMSys, globalLDAPConfig
-	defer func() { globalIAMSys, globalLDAPConfig = oldIAM, oldLDAP }()
-	globalLDAPConfig = ldap.Config{Enabled: true}
-	sys := NewIAMSys()
-	globalIAMSys = sys
-	sys.store = &IAMObjectStore{}
-	sys.EnableLDAPSys()
-	setDefaultCannedPolicies(sys.iamPolicyDocsMap)
-	close(sys.configLoaded)
-
+	sys := initWebSessionIAM(t, true)
 	// The root account still uses the local password when LDAP is enabled.
 	web := webAPIHandlers{}
 	req := httptest.NewRequest(http.MethodPost, "/minio/webrpc", nil)
@@ -207,13 +268,48 @@ func TestLDAPWebSession(t *testing.T) {
 		t.Fatal(err)
 	}
 	cred.ParentUser, cred.Groups = user, []string{group}
-	sys.iamUsersMap[cred.AccessKey] = cred
+	if err := sys.SetTempUser(cred.AccessKey, cred, ""); err != nil {
+		t.Fatal(err)
+	}
 	sys.iamGroupPolicyMap[group] = newMappedPolicy("readonly")
 
-	claims, owner, err := webTokenAuthenticate(cred.SessionToken)
+	req.Header.Set("Authorization", "Bearer "+cred.SessionToken)
+	if _, _, err := webRequestAuthenticate(req); err == nil {
+		t.Error("STS credentials must not authenticate browser requests")
+	}
+	token, err := newWebSTSToken(cred, webSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	// Simulate a request on a different gateway with a cold IAM cache.
+	delete(sys.iamUsersMap, cred.AccessKey)
+	claims, owner, err := webRequestAuthenticate(req)
 	if err != nil || owner {
 		t.Fatalf("unexpected web session: owner=%v, err=%v", owner, err)
 	}
+
+	t.Run("download", func(t *testing.T) {
+		var reply URLTokenReply
+		if err := web.CreateURLToken(req, &WebGenericArgs{}, &reply); err != nil {
+			t.Fatal(err)
+		}
+		download, _, err := webTokenAuthenticate(reply.Token, webDownload)
+		if err != nil || download.Map()[ldapUser] != user {
+			t.Fatalf("invalid LDAP download token: %v", err)
+		}
+		exp, err := auth.ExpToInt64(download.Map()[expClaim])
+		if err != nil || exp == 0 || exp > UTCNow().Add(defaultURLJWTExpiry).Unix() {
+			t.Errorf("unexpected download expiry: %d, err=%v", exp, err)
+		}
+		if _, _, err := webTokenAuthenticate(reply.Token, webSession); err == nil {
+			t.Error("download token accepted as a browser session")
+		}
+		if _, _, err := webTokenAuthenticate(cred.SessionToken, webDownload); err == nil {
+			t.Error("STS token accepted as a download token")
+		}
+	})
+
 	args := iampolicy.Args{
 		AccountName: claims.AccessKey,
 		Claims:      claims.Map(),
@@ -224,6 +320,29 @@ func TestLDAPWebSession(t *testing.T) {
 	if !sys.IsAllowed(args) {
 		t.Error("group policy should allow reading")
 	}
+	t.Run("OPA", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			var body struct {
+				Input iampolicy.Args `json:"input"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Error(err)
+			}
+			fmt.Fprintf(w, `{"result":%t}`, reflect.DeepEqual(body.Input.Groups, cred.Groups))
+		}))
+		defer server.Close()
+		url, err := xnet.ParseHTTPURL(server.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		oldOPA := globalPolicyOPA
+		defer func() { globalPolicyOPA = oldOPA }()
+		globalPolicyOPA = opa.New(opa.Args{URL: url, CloseRespFn: xhttp.DrainBody})
+		if !sys.IsAllowed(args) {
+			t.Error("OPA did not receive LDAP group membership")
+		}
+	})
+
 	sys.iamGroupPolicyMap[group] = newMappedPolicy("writeonly")
 	if sys.IsAllowed(args) {
 		t.Error("session retained read access after group policy changed")
@@ -240,8 +359,8 @@ func TestLDAPWebSession(t *testing.T) {
 }
 
 func TestLDAPPolicyMappings(t *testing.T) {
-	const user = "uid=alice,ou=people,dc=example"
-	const group = "cn=team,ou=groups,dc=example"
+	const user = "uid=alice,ou=People,dc=example"
+	const group = "cn=team,ou=Groups,dc=example"
 
 	oldLDAP := globalLDAPConfig
 	defer func() { globalLDAPConfig = oldLDAP }()
@@ -256,6 +375,8 @@ func TestLDAPPolicyMappings(t *testing.T) {
 	close(sys.configLoaded)
 	sys.iamGroupPolicyMap[group] = newMappedPolicy("readonly")
 	sys.iamUserPolicyMap[user] = newMappedPolicy("readonly")
+	sys.iamUserPolicyMap["uid=bob,ou=people,dc=example"] = MappedPolicy{}
+	sys.iamGroupPolicyMap["cn=empty,ou=groups,dc=example"] = MappedPolicy{}
 	sys.iamUserPolicyMap["temp"] = newMappedPolicy("readwrite")
 	sys.iamUserPolicyMap["uid=bob,dc=elsewhere"] = newMappedPolicy("readonly")
 	sys.iamGroupPolicyMap["local"] = newMappedPolicy("readonly")
@@ -266,6 +387,12 @@ func TestLDAPPolicyMappings(t *testing.T) {
 	groups, err := sys.ListGroups()
 	if err != nil || !reflect.DeepEqual(groups, []string{group}) {
 		t.Errorf("unexpected LDAP groups: %v, err=%v", groups, err)
+	}
+
+	globalLDAPConfig.UserDNSearchBaseDN = user
+	globalLDAPConfig.GroupSearchBaseDistNames = []string{group}
+	if !globalLDAPConfig.MatchesUser(user) || !globalLDAPConfig.MatchesGroup(group) {
+		t.Error("whole-subtree searches include the base DN")
 	}
 
 	globalLDAPConfig = ldap.Config{Enabled: true, UsernameFormats: []string{"%s@example.test"}}

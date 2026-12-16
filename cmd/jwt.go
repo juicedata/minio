@@ -31,6 +31,9 @@ import (
 const (
 	jwtAlgorithm = "Bearer"
 
+	webSession  = "minio-web-session"
+	webDownload = "minio-web-download"
+
 	// Default JWT token for web handlers is one day.
 	defaultJWTExpiry = 24 * time.Hour
 
@@ -99,44 +102,52 @@ func authenticateURL(accessKey, secretKey string) (string, error) {
 	return authenticateJWTUsers(accessKey, secretKey, defaultURLJWTExpiry)
 }
 
-// Callback function used for parsing
-func webTokenCallback(claims *xjwt.MapClaims) ([]byte, error) {
-	if claims.AccessKey == globalActiveCred.AccessKey {
-		return []byte(globalActiveCred.SecretKey), nil
-	}
-	ok, _, err := globalIAMSys.IsTempUser(claims.AccessKey)
-	if err != nil {
-		if err == errNoSuchUser {
-			return nil, errInvalidAccessKeyID
-		}
-		return nil, err
-	}
-	if ok {
-		return []byte(globalActiveCred.SecretKey), nil
-	}
-	cred, ok := globalIAMSys.GetUser(claims.AccessKey)
-	if !ok {
-		return nil, errInvalidAccessKeyID
-	}
-	return []byte(cred.SecretKey), nil
+// STS credentials can appear in presigned URLs. Use distinct signing keys
+// for browser sessions and short-lived browser downloads.
+func webSTSKey(purpose string) []byte {
+	return sumHMAC([]byte(globalActiveCred.SecretKey), []byte(purpose))
+}
 
+func newWebSTSToken(cred auth.Credentials, purpose string) (string, error) {
+	claims, err := auth.ExtractClaims(cred.SessionToken, globalActiveCred.SecretKey)
+	if err != nil {
+		return "", err
+	}
+	if purpose == webDownload {
+		if expires := UTCNow().Add(defaultURLJWTExpiry); expires.Before(cred.Expiration) {
+			claims.SetExpiry(expires)
+		}
+	}
+	return jwtgo.NewWithClaims(jwtgo.SigningMethodHS512, claims).SignedString(webSTSKey(purpose))
 }
 
 func isAuthTokenValid(token string) bool {
-	_, _, err := webTokenAuthenticate(token)
+	_, _, err := webTokenAuthenticate(token, webDownload)
 	return err == nil
 }
 
-func webTokenAuthenticate(token string) (*xjwt.MapClaims, bool, error) {
+func webTokenAuthenticate(token, purpose string) (*xjwt.MapClaims, bool, error) {
 	if token == "" {
 		return nil, false, errNoAuthToken
 	}
 	claims := xjwt.NewMapClaims()
-	if err := xjwt.ParseWithClaims(token, claims, webTokenCallback); err != nil {
+	err := xjwt.ParseWithClaims(token, claims, func(c *xjwt.MapClaims) ([]byte, error) {
+		if c.AccessKey == globalActiveCred.AccessKey {
+			return []byte(globalActiveCred.SecretKey), nil
+		}
+		cred, ok := globalIAMSys.GetUser(c.AccessKey)
+		if !ok {
+			return nil, errInvalidAccessKeyID
+		}
+		if cred.IsTemp() {
+			return webSTSKey(purpose), nil
+		}
+		return []byte(cred.SecretKey), nil
+	})
+	if err != nil {
 		return claims, false, errAuthentication
 	}
-	owner := claims.AccessKey == globalActiveCred.AccessKey
-	return claims, owner, nil
+	return claims, claims.AccessKey == globalActiveCred.AccessKey, nil
 }
 
 // Check if the request is authenticated.
@@ -150,12 +161,7 @@ func webRequestAuthenticate(req *http.Request) (*xjwt.MapClaims, bool, error) {
 		}
 		return nil, false, err
 	}
-	claims := xjwt.NewMapClaims()
-	if err := xjwt.ParseWithClaims(token, claims, webTokenCallback); err != nil {
-		return claims, false, errAuthentication
-	}
-	owner := claims.AccessKey == globalActiveCred.AccessKey
-	return claims, owner, nil
+	return webTokenAuthenticate(token, webSession)
 }
 
 func newAuthToken(audience string) string {

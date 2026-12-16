@@ -920,7 +920,10 @@ func (sys *IAMSys) ListUsers() (map[string]madmin.UserInfo, error) {
 	users := make(map[string]madmin.UserInfo)
 	if sys.usersSysType == LDAPUsersSysType {
 		for name, policy := range sys.iamUserPolicyMap {
-			if _, local := sys.iamUsersMap[name]; !local && globalLDAPConfig.MatchesUser(name) {
+			if _, local := sys.iamUsersMap[name]; local || policy.Policies == "" {
+				continue
+			}
+			if globalLDAPConfig.MatchesUser(name) {
 				users[name] = madmin.UserInfo{PolicyName: policy.Policies, Status: madmin.AccountEnabled}
 			}
 		}
@@ -1820,8 +1823,8 @@ func (sys *IAMSys) ListGroups() (r []string, err error) {
 
 	if sys.usersSysType == LDAPUsersSysType {
 		r = make([]string, 0, len(sys.iamGroupPolicyMap))
-		for name := range sys.iamGroupPolicyMap {
-			if globalLDAPConfig.MatchesGroup(name) {
+		for name, policy := range sys.iamGroupPolicyMap {
+			if policy.Policies != "" && globalLDAPConfig.MatchesGroup(name) {
 				r = append(r, name)
 			}
 		}
@@ -2142,15 +2145,6 @@ func (sys *IAMSys) IsAllowedLDAPSTS(args iampolicy.Args, parentUser string) bool
 		return false
 	}
 
-	// Browser requests carry the session token but omit the LDAP groups.
-	if args.Groups == nil {
-		cred, ok := sys.GetUser(args.AccountName)
-		if !ok {
-			return false
-		}
-		args.Groups = cred.Groups
-	}
-
 	// Check policy for this LDAP user.
 	ldapPolicies, err := sys.PolicyDBGet(parentUser, false, args.Groups...)
 	if err != nil {
@@ -2304,6 +2298,17 @@ func (sys *IAMSys) GetCombinedPolicy(policies ...string) iampolicy.Policy {
 
 // IsAllowed - checks given policy args is allowed to continue the Rest API.
 func (sys *IAMSys) IsAllowed(args iampolicy.Args) bool {
+	// Browser requests omit groups. Restore them before either authorization path.
+	if args.Groups == nil && args.Claims[ldapUser] != nil && sys.usersSysType == LDAPUsersSysType {
+		cred, ok := sys.GetUser(args.AccountName)
+		if !ok {
+			return false
+		}
+		if cred.IsTemp() {
+			args.Groups = cred.Groups
+		}
+	}
+
 	// If opa is configured, use OPA always.
 	if globalPolicyOPA != nil {
 		ok, err := globalPolicyOPA.IsAllowed(args)
