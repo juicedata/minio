@@ -412,6 +412,39 @@ func (l *Config) Connect() (ldapConn *ldap.Conn, err error) {
 	})
 }
 
+// MatchesUser reports whether a policy mapping matches a configured LDAP user name.
+func (l Config) MatchesUser(name string) bool {
+	for _, format := range l.UsernameFormats {
+		prefix, suffix, ok := strings.Cut(format, "%s")
+		if ok && len(name) > len(prefix)+len(suffix) && strings.HasPrefix(name, prefix) && strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return matchesBaseDN(name, l.UserDNSearchBaseDN)
+}
+
+// MatchesGroup reports whether a policy mapping falls under a group search base.
+func (l Config) MatchesGroup(name string) bool {
+	for _, base := range l.GroupSearchBaseDistNames {
+		if matchesBaseDN(name, base) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesBaseDN(name, base string) bool {
+	if base == "" {
+		return false
+	}
+	dn, err := ldap.ParseDN(name)
+	if err != nil {
+		return false
+	}
+	parent, err := ldap.ParseDN(base)
+	return err == nil && parent.AncestorOf(dn)
+}
+
 // GetExpiryDuration - return parsed expiry duration.
 func (l Config) GetExpiryDuration() time.Duration {
 	return l.stsExpiryDuration

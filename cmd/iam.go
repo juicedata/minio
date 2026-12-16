@@ -912,16 +912,20 @@ func (sys *IAMSys) ListUsers() (map[string]madmin.UserInfo, error) {
 		return nil, errServerNotInitialized
 	}
 
-	if sys.usersSysType != MinIOUsersSysType {
-		return nil, errIAMActionNotAllowed
-	}
-
 	<-sys.configLoaded
 
 	sys.Lock()
 	defer sys.Unlock()
 
-	var users = make(map[string]madmin.UserInfo)
+	users := make(map[string]madmin.UserInfo)
+	if sys.usersSysType == LDAPUsersSysType {
+		for name, policy := range sys.iamUserPolicyMap {
+			if _, local := sys.iamUsersMap[name]; !local && globalLDAPConfig.MatchesUser(name) {
+				users[name] = madmin.UserInfo{PolicyName: policy.Policies, Status: madmin.AccountEnabled}
+			}
+		}
+		return users, nil
+	}
 
 	for k, v := range sys.iamUsersMap {
 		if !v.IsTemp() && !v.IsServiceAccount() {
@@ -1008,6 +1012,7 @@ func (sys *IAMSys) GetUserInfo(name string) (u madmin.UserInfo, err error) {
 		}
 		return madmin.UserInfo{
 			PolicyName: mappedPolicy.Policies,
+			Status:     madmin.AccountEnabled,
 			MemberOf:   memberships.ToSlice(),
 		}, nil
 	}
@@ -1808,14 +1813,20 @@ func (sys *IAMSys) ListGroups() (r []string, err error) {
 		return r, errServerNotInitialized
 	}
 
-	if sys.usersSysType != MinIOUsersSysType {
-		return nil, errIAMActionNotAllowed
-	}
-
 	<-sys.configLoaded
 
 	sys.Lock()
 	defer sys.Unlock()
+
+	if sys.usersSysType == LDAPUsersSysType {
+		r = make([]string, 0, len(sys.iamGroupPolicyMap))
+		for name := range sys.iamGroupPolicyMap {
+			if globalLDAPConfig.MatchesGroup(name) {
+				r = append(r, name)
+			}
+		}
+		return r, nil
+	}
 
 	r = make([]string, 0, len(sys.iamGroupsMap))
 	for k := range sys.iamGroupsMap {

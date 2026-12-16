@@ -41,6 +41,7 @@ import (
 	"github.com/minio/minio/pkg/auth"
 	"github.com/minio/minio/pkg/hash"
 	iampolicy "github.com/minio/minio/pkg/iam/policy"
+	"github.com/minio/minio/pkg/madmin"
 )
 
 // Implement a dummy flush writer.
@@ -235,6 +236,43 @@ func TestLDAPWebSession(t *testing.T) {
 	delete(sys.iamGroupPolicyMap, group)
 	if sys.IsAllowed(args) {
 		t.Error("session retained access after policy removal")
+	}
+}
+
+func TestLDAPPolicyMappings(t *testing.T) {
+	const user = "uid=alice,ou=people,dc=example"
+	const group = "cn=team,ou=groups,dc=example"
+
+	oldLDAP := globalLDAPConfig
+	defer func() { globalLDAPConfig = oldLDAP }()
+	globalLDAPConfig = ldap.Config{
+		Enabled:                  true,
+		UserDNSearchBaseDN:       "ou=people,dc=example",
+		GroupSearchBaseDistNames: []string{"ou=other,dc=example", "ou=groups,dc=example"},
+	}
+	sys := NewIAMSys()
+	sys.store = &IAMObjectStore{}
+	sys.EnableLDAPSys()
+	close(sys.configLoaded)
+	sys.iamGroupPolicyMap[group] = newMappedPolicy("readonly")
+	sys.iamUserPolicyMap[user] = newMappedPolicy("readonly")
+	sys.iamUserPolicyMap["temp"] = newMappedPolicy("readwrite")
+	sys.iamUserPolicyMap["uid=bob,dc=elsewhere"] = newMappedPolicy("readonly")
+	sys.iamGroupPolicyMap["local"] = newMappedPolicy("readonly")
+	users, err := sys.ListUsers()
+	if err != nil || len(users) != 1 || users[user].PolicyName != "readonly" || users[user].Status != madmin.AccountEnabled {
+		t.Errorf("unexpected LDAP users: %v, err=%v", users, err)
+	}
+	groups, err := sys.ListGroups()
+	if err != nil || !reflect.DeepEqual(groups, []string{group}) {
+		t.Errorf("unexpected LDAP groups: %v, err=%v", groups, err)
+	}
+
+	globalLDAPConfig = ldap.Config{Enabled: true, UsernameFormats: []string{"%s@example.test"}}
+	sys.iamUserPolicyMap["alice@example.test"] = newMappedPolicy("readonly")
+	users, err = sys.ListUsers()
+	if err != nil || len(users) != 1 || users["alice@example.test"].PolicyName != "readonly" {
+		t.Errorf("unexpected LDAP users in username format mode: %v, err=%v", users, err)
 	}
 }
 

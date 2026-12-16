@@ -277,6 +277,7 @@ MinIO Server comes with an embedded web based object browser. Point your web bro
 
 When LDAP is enabled, enter your LDAP username in **Access Key** and your password in **Secret Key**. The root account still uses its local credentials.
 Your LDAP user or one of your groups must have a policy assigned. Browser sessions use the LDAP STS lifetime (`MINIO_IDENTITY_LDAP_STS_EXPIRY`, default `1h`).
+The admin user and group lists show LDAP identities with direct policy mappings. A user who inherits access only through a group can sign in without appearing in the user list.
 
 ## Test using MinIO Client `mc`
 `mc` provides a modern alternative to UNIX commands like ls, cat, cp, mirror, diff etc. It supports filesystems and Amazon S3 compatible cloud storage services. Follow the MinIO Client [Quickstart Guide](https://docs.min.io/docs/minio-client-quickstart-guide) for further instructions.
