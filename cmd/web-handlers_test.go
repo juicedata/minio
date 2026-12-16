@@ -32,11 +32,15 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
-	jwtgo "github.com/golang-jwt/jwt/v4"
 	humanize "github.com/dustin/go-humanize"
+	jwtgo "github.com/golang-jwt/jwt/v4"
+	"github.com/minio/minio/cmd/config/identity/ldap"
 	xjwt "github.com/minio/minio/cmd/jwt"
+	"github.com/minio/minio/pkg/auth"
 	"github.com/minio/minio/pkg/hash"
+	iampolicy "github.com/minio/minio/pkg/iam/policy"
 )
 
 // Implement a dummy flush writer.
@@ -165,6 +169,72 @@ func testLoginWebHandler(obj ObjectLayer, instanceType string, t TestErrHandler)
 			t.Fatalf("Test %d: Expected to fail but it didn't, %v", i+1, err)
 		}
 
+	}
+}
+
+func TestLDAPWebSession(t *testing.T) {
+	const user = "uid=alice,ou=people,dc=example"
+	const group = "cn=team,ou=groups,dc=example"
+
+	oldIAM, oldLDAP := globalIAMSys, globalLDAPConfig
+	defer func() { globalIAMSys, globalLDAPConfig = oldIAM, oldLDAP }()
+	globalLDAPConfig = ldap.Config{Enabled: true}
+	sys := NewIAMSys()
+	globalIAMSys = sys
+	sys.store = &IAMObjectStore{}
+	sys.EnableLDAPSys()
+	setDefaultCannedPolicies(sys.iamPolicyDocsMap)
+	close(sys.configLoaded)
+
+	// The root account still uses the local password when LDAP is enabled.
+	web := webAPIHandlers{}
+	req := httptest.NewRequest(http.MethodPost, "/minio/webrpc", nil)
+	login := LoginArgs{Username: globalActiveCred.AccessKey, Password: globalActiveCred.SecretKey}
+	if err := web.Login(req, &login, &LoginRep{}); err != nil {
+		t.Fatal(err)
+	}
+	login.Password = "wrong-password"
+	if err := web.Login(req, &login, &LoginRep{}); err == nil {
+		t.Fatal("accepted an invalid root password")
+	}
+
+	cred, err := auth.GetNewCredentialsWithMetadata(map[string]interface{}{
+		expClaim: UTCNow().Add(time.Hour).Unix(),
+		ldapUser: user,
+	}, globalActiveCred.SecretKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred.ParentUser, cred.Groups = user, []string{group}
+	sys.iamUsersMap[cred.AccessKey] = cred
+	sys.iamGroupPolicyMap[group] = newMappedPolicy("readonly")
+
+	claims, owner, err := webTokenAuthenticate(cred.SessionToken)
+	if err != nil || owner {
+		t.Fatalf("unexpected web session: owner=%v, err=%v", owner, err)
+	}
+	args := iampolicy.Args{
+		AccountName: claims.AccessKey,
+		Claims:      claims.Map(),
+		BucketName:  "bucket",
+		ObjectName:  "file",
+		Action:      iampolicy.GetObjectAction,
+	}
+	if !sys.IsAllowed(args) {
+		t.Error("group policy should allow reading")
+	}
+	sys.iamGroupPolicyMap[group] = newMappedPolicy("writeonly")
+	if sys.IsAllowed(args) {
+		t.Error("session retained read access after group policy changed")
+	}
+	args.Action = iampolicy.PutObjectAction
+	if !sys.IsAllowed(args) {
+		t.Error("session did not pick up write access")
+	}
+
+	delete(sys.iamGroupPolicyMap, group)
+	if sys.IsAllowed(args) {
+		t.Error("session retained access after policy removal")
 	}
 }
 

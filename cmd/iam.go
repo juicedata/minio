@@ -2131,6 +2131,15 @@ func (sys *IAMSys) IsAllowedLDAPSTS(args iampolicy.Args, parentUser string) bool
 		return false
 	}
 
+	// Browser requests carry the session token but omit the LDAP groups.
+	if args.Groups == nil {
+		cred, ok := sys.GetUser(args.AccountName)
+		if !ok {
+			return false
+		}
+		args.Groups = cred.Groups
+	}
+
 	// Check policy for this LDAP user.
 	ldapPolicies, err := sys.PolicyDBGet(parentUser, false, args.Groups...)
 	if err != nil {

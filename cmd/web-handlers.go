@@ -996,12 +996,25 @@ type LoginRep struct {
 // Login - user login handler.
 func (web *webAPIHandlers) Login(r *http.Request, args *LoginArgs, reply *LoginRep) error {
 	ctx := newWebContext(r, args, "WebLogin")
-	token, err := authenticateWeb(args.Username, args.Password)
-	if err != nil {
-		return toJSONError(ctx, err)
+	if globalLDAPConfig.Enabled && args.Username != globalActiveCred.AccessKey {
+		if args.Username == "" || args.Password == "" {
+			return toJSONError(ctx, errAuthentication)
+		}
+		cred, code, err := issueLDAPCredentials(ctx, args.Username, args.Password, "")
+		if err != nil {
+			if code == ErrSTSInternalError {
+				logger.LogIf(ctx, err)
+			}
+			return toJSONError(ctx, errAuthentication)
+		}
+		reply.Token = cred.SessionToken
+	} else {
+		token, err := authenticateWeb(args.Username, args.Password)
+		if err != nil {
+			return toJSONError(ctx, err)
+		}
+		reply.Token = token
 	}
-
-	reply.Token = token
 	reply.UIVersion = uiVersion
 	return nil
 }
