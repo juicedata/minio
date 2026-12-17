@@ -414,8 +414,10 @@ func (l *Config) Connect() (ldapConn *ldap.Conn, err error) {
 
 // MatchesUser reports whether a policy mapping matches a configured LDAP user name.
 func (l Config) MatchesUser(name string) bool {
+	const placeholder = "\x00"
 	for _, format := range l.UsernameFormats {
-		prefix, suffix, ok := strings.Cut(format, "%s")
+		// Apply the same percent escaping as usernameFormatsBind.
+		prefix, suffix, ok := strings.Cut(fmt.Sprintf(format, placeholder), placeholder)
 		if ok && len(name) > len(prefix)+len(suffix) && strings.HasPrefix(name, prefix) && strings.HasSuffix(name, suffix) {
 			return true
 		}
@@ -433,33 +435,15 @@ func (l Config) MatchesGroup(name string) bool {
 	return false
 }
 
-// go-ldap compares attribute types case-insensitively but values exactly.
-// Normalize common case-insensitive naming attributes for search-base checks.
-func parseSearchDN(name string) (*ldap.DN, error) {
-	dn, err := ldap.ParseDN(name)
-	if err != nil {
-		return nil, err
-	}
-	for _, rdn := range dn.RDNs {
-		for _, attr := range rdn.Attributes {
-			switch strings.ToLower(attr.Type) {
-			case "cn", "ou", "o", "dc", "uid":
-				attr.Value = strings.ToLower(attr.Value)
-			}
-		}
-	}
-	return dn, nil
-}
-
 func matchesBaseDN(name, base string) bool {
 	if base == "" {
 		return false
 	}
-	dn, err := parseSearchDN(name)
+	dn, err := ldap.ParseDN(name)
 	if err != nil {
 		return false
 	}
-	parent, err := parseSearchDN(base)
+	parent, err := ldap.ParseDN(base)
 	// ScopeWholeSubtree includes the base entry itself.
 	return err == nil && (parent.Equal(dn) || parent.AncestorOf(dn))
 }

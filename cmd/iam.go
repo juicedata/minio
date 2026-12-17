@@ -339,6 +339,11 @@ func (sys *IAMSys) LoadMappedPolicies(isGroup bool) error {
 	if err := sys.store.loadMappedPolicies(context.Background(), regularUser, isGroup, m); err != nil {
 		return err
 	}
+	if !isGroup && sys.usersSysType == LDAPUsersSysType {
+		if err := sys.store.loadMappedPolicies(context.Background(), stsUser, false, m); err != nil {
+			return err
+		}
+	}
 	sys.Lock()
 	defer sys.Unlock()
 	if isGroup {
@@ -688,16 +693,14 @@ func (sys *IAMSys) DeletePolicy(policyName string) error {
 		pset := mp.policySet()
 		if pset.Contains(policyName) {
 			cr, ok := sys.iamUsersMap[u]
-			if !ok {
-				// This case can happen when an temporary account
-				// is deleted or expired, removed it from userPolicyMap.
+			// LDAP policies are mapped to parent DNs without local credentials.
+			if !ok && sys.usersSysType != LDAPUsersSysType {
 				delete(sys.iamUserPolicyMap, u)
 				continue
 			}
 			pset.Remove(policyName)
-			// User is from STS if the cred are temporary
 			sys.Unlock()
-			if cr.IsTemp() {
+			if !ok || cr.IsTemp() {
 				sys.policyDBSet(u, strings.Join(pset.ToSlice(), ","), stsUser, false)
 			} else {
 				sys.policyDBSet(u, strings.Join(pset.ToSlice(), ","), regularUser, false)
@@ -2299,7 +2302,8 @@ func (sys *IAMSys) GetCombinedPolicy(policies ...string) iampolicy.Policy {
 // IsAllowed - checks given policy args is allowed to continue the Rest API.
 func (sys *IAMSys) IsAllowed(args iampolicy.Args) bool {
 	// Browser requests omit groups. Restore them before either authorization path.
-	if args.Groups == nil && args.Claims[ldapUser] != nil && sys.usersSysType == LDAPUsersSysType {
+	dn, _ := args.Claims[ldapUser].(string)
+	if args.Groups == nil && dn != "" && args.AccountName != dn && sys.usersSysType == LDAPUsersSysType {
 		cred, ok := sys.GetUser(args.AccountName)
 		if !ok {
 			return false
