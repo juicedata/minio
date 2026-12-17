@@ -996,12 +996,26 @@ type LoginRep struct {
 // Login - user login handler.
 func (web *webAPIHandlers) Login(r *http.Request, args *LoginArgs, reply *LoginRep) error {
 	ctx := newWebContext(r, args, "WebLogin")
-	token, err := authenticateWeb(args.Username, args.Password)
-	if err != nil {
-		return toJSONError(ctx, err)
+	if globalLDAPConfig.Enabled && args.Username != globalActiveCred.AccessKey {
+		if args.Username == "" || args.Password == "" {
+			return toJSONError(ctx, errAuthentication)
+		}
+		cred, _, err := issueLDAPCredentials(ctx, args.Username, args.Password, "")
+		if err != nil {
+			logger.LogOnceIf(ctx, err, "ldap-web-login")
+			return toJSONError(ctx, errAuthentication)
+		}
+		reply.Token, err = newWebSTSToken(cred, webSession)
+		if err != nil {
+			return toJSONError(ctx, err)
+		}
+	} else {
+		token, err := authenticateWeb(args.Username, args.Password)
+		if err != nil {
+			return toJSONError(ctx, err)
+		}
+		reply.Token = token
 	}
-
-	reply.Token = token
 	reply.UIVersion = uiVersion
 	return nil
 }
@@ -1100,15 +1114,14 @@ func (web *webAPIHandlers) CreateURLToken(r *http.Request, args *WebGenericArgs,
 		}
 	}
 
-	if creds.SessionToken != "" {
-		// Use the same session token for URL token.
-		reply.Token = creds.SessionToken
+	var err error
+	if creds.IsTemp() {
+		reply.Token, err = newWebSTSToken(creds, webDownload)
 	} else {
-		token, err := authenticateURL(creds.AccessKey, creds.SecretKey)
-		if err != nil {
-			return toJSONError(ctx, err)
-		}
-		reply.Token = token
+		reply.Token, err = authenticateURL(creds.AccessKey, creds.SecretKey)
+	}
+	if err != nil {
+		return toJSONError(ctx, err)
 	}
 
 	reply.UIVersion = uiVersion
@@ -1369,7 +1382,7 @@ func (web *webAPIHandlers) Upload(w http.ResponseWriter, r *http.Request) {
 func (web *webAPIHandlers) Download(w http.ResponseWriter, r *http.Request) {
 	ctx := newContext(r, w, "WebDownload")
 
-	claims, owner, authErr := webTokenAuthenticate(r.URL.Query().Get("token"))
+	claims, owner, authErr := webTokenAuthenticate(r.URL.Query().Get("token"), webDownload)
 	defer logger.AuditLog(ctx, w, r, claims.Map())
 
 	objectAPI := web.ObjectAPI()
@@ -1567,7 +1580,7 @@ type DownloadZipArgs struct {
 func (web *webAPIHandlers) DownloadZip(w http.ResponseWriter, r *http.Request) {
 	host := handlers.GetSourceIP(r)
 
-	claims, owner, authErr := webTokenAuthenticate(r.URL.Query().Get("token"))
+	claims, owner, authErr := webTokenAuthenticate(r.URL.Query().Get("token"), webDownload)
 
 	ctx := newContext(r, w, "WebDownloadZip")
 	defer logger.AuditLog(ctx, w, r, claims.Map())
@@ -2310,7 +2323,10 @@ func (web *webAPIHandlers) LoginSTS(r *http.Request, args *LoginSTSArgs, reply *
 		}
 	}
 
-	reply.Token = cred.SessionToken
+	reply.Token, err = newWebSTSToken(cred, webSession)
+	if err != nil {
+		return toJSONError(ctx, err)
+	}
 	reply.UIVersion = uiVersion
 	return nil
 }

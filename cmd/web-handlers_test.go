@@ -32,11 +32,16 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
-	jwtgo "github.com/golang-jwt/jwt/v4"
 	humanize "github.com/dustin/go-humanize"
+	jwtgo "github.com/golang-jwt/jwt/v4"
+	"github.com/minio/minio/cmd/config/identity/ldap"
 	xjwt "github.com/minio/minio/cmd/jwt"
+	"github.com/minio/minio/pkg/auth"
 	"github.com/minio/minio/pkg/hash"
+	iampolicy "github.com/minio/minio/pkg/iam/policy"
+	"github.com/minio/minio/pkg/madmin"
 )
 
 // Implement a dummy flush writer.
@@ -165,6 +170,99 @@ func testLoginWebHandler(obj ObjectLayer, instanceType string, t TestErrHandler)
 			t.Fatalf("Test %d: Expected to fail but it didn't, %v", i+1, err)
 		}
 
+	}
+}
+
+func initLDAPTestIAM(t *testing.T) *IAMSys {
+	t.Helper()
+	oldIAM, oldLDAP := globalIAMSys, globalLDAPConfig
+	t.Cleanup(func() { globalIAMSys, globalLDAPConfig = oldIAM, oldLDAP })
+	globalLDAPConfig = ldap.Config{Enabled: true}
+	sys := NewIAMSys()
+	sys.store = &IAMObjectStore{}
+	sys.EnableLDAPSys()
+	setDefaultCannedPolicies(sys.iamPolicyDocsMap)
+	close(sys.configLoaded)
+	globalIAMSys = sys
+	return sys
+}
+
+func TestLDAPWebSession(t *testing.T) {
+	sys := initLDAPTestIAM(t)
+	web := webAPIHandlers{}
+	req := httptest.NewRequest(http.MethodPost, "/minio/webrpc", nil)
+
+	// The root account still uses its local credentials.
+	root := LoginArgs{Username: globalActiveCred.AccessKey, Password: globalActiveCred.SecretKey}
+	if err := web.Login(req, &root, &LoginRep{}); err != nil {
+		t.Fatal(err)
+	}
+
+	const user = "uid=alice,ou=people,dc=example"
+	const group = "cn=team,ou=groups,dc=example"
+	cred, err := auth.GetNewCredentialsWithMetadata(map[string]interface{}{
+		expClaim: UTCNow().Add(time.Hour).Unix(),
+		ldapUser: user,
+	}, globalActiveCred.SecretKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cred.ParentUser, cred.Groups = user, []string{group}
+	sys.iamUsersMap[cred.AccessKey] = cred
+	sys.iamGroupPolicyMap[group] = newMappedPolicy("readonly")
+
+	token, err := newWebSTSToken(cred, webSession)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	claims, owner, err := webRequestAuthenticate(req)
+	if err != nil || owner || claims.Map()[ldapUser] != user {
+		t.Fatalf("unexpected LDAP session: owner=%v, err=%v", owner, err)
+	}
+
+	args := iampolicy.Args{
+		AccountName: claims.AccessKey,
+		Claims:      claims.Map(),
+		BucketName:  "bucket",
+		ObjectName:  "file",
+		Action:      iampolicy.GetObjectAction,
+	}
+	if !sys.IsAllowed(args) {
+		t.Error("readonly group should allow reads")
+	}
+	args.Action = iampolicy.PutObjectAction
+	if sys.IsAllowed(args) {
+		t.Error("readonly group should deny writes")
+	}
+}
+
+func TestLDAPPolicyMappings(t *testing.T) {
+	sys := initLDAPTestIAM(t)
+	globalLDAPConfig.UserDNSearchBaseDN = "ou=people,dc=example"
+	globalLDAPConfig.GroupSearchBaseDistNames = []string{"ou=groups,dc=example"}
+
+	const user = "uid=alice,ou=people,dc=example"
+	const group = "cn=team,ou=groups,dc=example"
+	sys.iamUserPolicyMap[user] = newMappedPolicy("readonly")
+	sys.iamGroupPolicyMap[group] = newMappedPolicy("readwrite")
+	sys.iamUserPolicyMap["uid=bob,dc=elsewhere"] = newMappedPolicy("readonly")
+	sys.iamGroupPolicyMap["local"] = newMappedPolicy("readonly")
+
+	users, err := sys.ListUsers()
+	if err != nil || len(users) != 1 || users[user].PolicyName != "readonly" || users[user].Status != madmin.AccountEnabled {
+		t.Errorf("unexpected LDAP users: %v, err=%v", users, err)
+	}
+	groups, err := sys.ListGroups()
+	if err != nil || !reflect.DeepEqual(groups, []string{group}) {
+		t.Errorf("unexpected LDAP groups: %v, err=%v", groups, err)
+	}
+
+	globalLDAPConfig = ldap.Config{Enabled: true, UsernameFormats: []string{"%s@example.test"}}
+	sys.iamUserPolicyMap["alice@example.test"] = newMappedPolicy("readonly")
+	users, err = sys.ListUsers()
+	if err != nil || len(users) != 1 || users["alice@example.test"].PolicyName != "readonly" {
+		t.Errorf("unexpected LDAP users in username format mode: %v, err=%v", users, err)
 	}
 }
 

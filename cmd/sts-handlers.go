@@ -490,20 +490,38 @@ func (sts *stsAPIHandlers) AssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *
 		}
 	}
 
-	ldapUserDN, groupDistNames, err := globalLDAPConfig.Bind(ldapUsername, ldapPassword)
+	cred, code, err := issueLDAPCredentials(ctx, ldapUsername, ldapPassword, sessionPolicyStr)
 	if err != nil {
-		err = fmt.Errorf("LDAP server error: %w", err)
-		writeSTSErrorResponse(ctx, w, true, ErrSTSInvalidParameterValue, err)
+		writeSTSErrorResponse(ctx, w, true, code, err)
 		return
 	}
 
+	ldapIdentityResponse := &AssumeRoleWithLDAPResponse{
+		Result: LDAPIdentityResult{
+			Credentials: cred,
+		},
+	}
+	ldapIdentityResponse.ResponseMetadata.RequestID = w.Header().Get(xhttp.AmzRequestID)
+	encodedSuccessResponse := encodeResponse(ldapIdentityResponse)
+
+	writeSuccessResponseXML(w, encodedSuccessResponse)
+}
+
+func issueLDAPCredentials(ctx context.Context, ldapUsername, ldapPassword, sessionPolicyStr string) (auth.Credentials, STSErrorCode, error) {
+	ldapUserDN, groupDistNames, err := globalLDAPConfig.Bind(ldapUsername, ldapPassword)
+	if err != nil {
+		return auth.Credentials{}, ErrSTSInvalidParameterValue, fmt.Errorf("LDAP server error: %w", err)
+	}
+
 	// Check if this user or their groups have a policy applied.
-	ldapPolicies, _ := globalIAMSys.PolicyDBGet(ldapUserDN, false, groupDistNames...)
+	ldapPolicies, err := globalIAMSys.PolicyDBGet(ldapUserDN, false, groupDistNames...)
+	if err != nil {
+		return auth.Credentials{}, ErrSTSInternalError, err
+	}
 	if len(ldapPolicies) == 0 {
-		writeSTSErrorResponse(ctx, w, true, ErrSTSInvalidParameterValue,
+		return auth.Credentials{}, ErrSTSInvalidParameterValue,
 			fmt.Errorf("expecting a policy to be set for user `%s` or one of their groups: `%s` - rejecting this request",
-				ldapUserDN, strings.Join(groupDistNames, "`,`")))
-		return
+				ldapUserDN, strings.Join(groupDistNames, "`,`"))
 	}
 
 	expiryDur := globalLDAPConfig.GetExpiryDuration()
@@ -519,8 +537,7 @@ func (sts *stsAPIHandlers) AssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *
 	secret := globalActiveCred.SecretKey
 	cred, err := auth.GetNewCredentialsWithMetadata(m, secret)
 	if err != nil {
-		writeSTSErrorResponse(ctx, w, true, ErrSTSInternalError, err)
-		return
+		return auth.Credentials{}, ErrSTSInternalError, err
 	}
 
 	// Set the parent of the temporary access key, this is useful
@@ -535,8 +552,7 @@ func (sts *stsAPIHandlers) AssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *
 	// LDAP policies are applied automatically using their ldapUser, ldapGroups
 	// mapping.
 	if err = globalIAMSys.SetTempUser(cred.AccessKey, cred, ""); err != nil {
-		writeSTSErrorResponse(ctx, w, true, ErrSTSInternalError, err)
-		return
+		return auth.Credentials{}, ErrSTSInternalError, err
 	}
 
 	// Notify all other MinIO peers to reload temp users
@@ -547,13 +563,5 @@ func (sts *stsAPIHandlers) AssumeRoleWithLDAPIdentity(w http.ResponseWriter, r *
 		}
 	}
 
-	ldapIdentityResponse := &AssumeRoleWithLDAPResponse{
-		Result: LDAPIdentityResult{
-			Credentials: cred,
-		},
-	}
-	ldapIdentityResponse.ResponseMetadata.RequestID = w.Header().Get(xhttp.AmzRequestID)
-	encodedSuccessResponse := encodeResponse(ldapIdentityResponse)
-
-	writeSuccessResponseXML(w, encodedSuccessResponse)
+	return cred, ErrSTSNone, nil
 }

@@ -339,6 +339,11 @@ func (sys *IAMSys) LoadMappedPolicies(isGroup bool) error {
 	if err := sys.store.loadMappedPolicies(context.Background(), regularUser, isGroup, m); err != nil {
 		return err
 	}
+	if !isGroup && sys.usersSysType == LDAPUsersSysType {
+		if err := sys.store.loadMappedPolicies(context.Background(), stsUser, false, m); err != nil {
+			return err
+		}
+	}
 	sys.Lock()
 	defer sys.Unlock()
 	if isGroup {
@@ -688,16 +693,14 @@ func (sys *IAMSys) DeletePolicy(policyName string) error {
 		pset := mp.policySet()
 		if pset.Contains(policyName) {
 			cr, ok := sys.iamUsersMap[u]
-			if !ok {
-				// This case can happen when an temporary account
-				// is deleted or expired, removed it from userPolicyMap.
+			// LDAP policies are mapped to parent DNs without local credentials.
+			if !ok && sys.usersSysType != LDAPUsersSysType {
 				delete(sys.iamUserPolicyMap, u)
 				continue
 			}
 			pset.Remove(policyName)
-			// User is from STS if the cred are temporary
 			sys.Unlock()
-			if cr.IsTemp() {
+			if !ok || cr.IsTemp() {
 				sys.policyDBSet(u, strings.Join(pset.ToSlice(), ","), stsUser, false)
 			} else {
 				sys.policyDBSet(u, strings.Join(pset.ToSlice(), ","), regularUser, false)
@@ -912,16 +915,23 @@ func (sys *IAMSys) ListUsers() (map[string]madmin.UserInfo, error) {
 		return nil, errServerNotInitialized
 	}
 
-	if sys.usersSysType != MinIOUsersSysType {
-		return nil, errIAMActionNotAllowed
-	}
-
 	<-sys.configLoaded
 
 	sys.Lock()
 	defer sys.Unlock()
 
-	var users = make(map[string]madmin.UserInfo)
+	users := make(map[string]madmin.UserInfo)
+	if sys.usersSysType == LDAPUsersSysType {
+		for name, policy := range sys.iamUserPolicyMap {
+			if _, local := sys.iamUsersMap[name]; local || policy.Policies == "" {
+				continue
+			}
+			if globalLDAPConfig.MatchesUser(name) {
+				users[name] = madmin.UserInfo{PolicyName: policy.Policies, Status: madmin.AccountEnabled}
+			}
+		}
+		return users, nil
+	}
 
 	for k, v := range sys.iamUsersMap {
 		if !v.IsTemp() && !v.IsServiceAccount() {
@@ -1008,6 +1018,7 @@ func (sys *IAMSys) GetUserInfo(name string) (u madmin.UserInfo, err error) {
 		}
 		return madmin.UserInfo{
 			PolicyName: mappedPolicy.Policies,
+			Status:     madmin.AccountEnabled,
 			MemberOf:   memberships.ToSlice(),
 		}, nil
 	}
@@ -1808,14 +1819,20 @@ func (sys *IAMSys) ListGroups() (r []string, err error) {
 		return r, errServerNotInitialized
 	}
 
-	if sys.usersSysType != MinIOUsersSysType {
-		return nil, errIAMActionNotAllowed
-	}
-
 	<-sys.configLoaded
 
 	sys.Lock()
 	defer sys.Unlock()
+
+	if sys.usersSysType == LDAPUsersSysType {
+		r = make([]string, 0, len(sys.iamGroupPolicyMap))
+		for name, policy := range sys.iamGroupPolicyMap {
+			if policy.Policies != "" && globalLDAPConfig.MatchesGroup(name) {
+				r = append(r, name)
+			}
+		}
+		return r, nil
+	}
 
 	r = make([]string, 0, len(sys.iamGroupsMap))
 	for k := range sys.iamGroupsMap {
@@ -2284,6 +2301,18 @@ func (sys *IAMSys) GetCombinedPolicy(policies ...string) iampolicy.Policy {
 
 // IsAllowed - checks given policy args is allowed to continue the Rest API.
 func (sys *IAMSys) IsAllowed(args iampolicy.Args) bool {
+	// Browser requests omit groups. Restore them before either authorization path.
+	dn, _ := args.Claims[ldapUser].(string)
+	if args.Groups == nil && dn != "" && args.AccountName != dn && sys.usersSysType == LDAPUsersSysType {
+		cred, ok := sys.GetUser(args.AccountName)
+		if !ok {
+			return false
+		}
+		if cred.IsTemp() {
+			args.Groups = cred.Groups
+		}
+	}
+
 	// If opa is configured, use OPA always.
 	if globalPolicyOPA != nil {
 		ok, err := globalPolicyOPA.IsAllowed(args)
