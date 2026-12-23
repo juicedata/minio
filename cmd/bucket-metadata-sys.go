@@ -36,6 +36,7 @@ import (
 	"github.com/minio/minio/pkg/event"
 	"github.com/minio/minio/pkg/madmin"
 	"github.com/minio/minio/pkg/sync/errgroup"
+	"golang.org/x/sync/singleflight"
 )
 
 // BucketMetadataSys captures all bucket metadata for a given cluster.
@@ -43,6 +44,7 @@ type BucketMetadataSys struct {
 	sync.RWMutex
 	metadataMap     map[string]BucketMetadata
 	refreshInterval time.Duration
+	refreshGroup    singleflight.Group
 }
 
 // Remove bucket metadata from memory.
@@ -67,14 +69,18 @@ func (sys *BucketMetadataSys) Set(bucket string, meta BucketMetadata) {
 	}
 
 	if bucket != MinioMetaBucket {
-		// Independent JuiceFS gateways do not receive peer metadata notifications.
-		if globalIsJFSGateway {
-			meta.cacheExpiresAt = time.Now().Add(sys.refreshInterval)
-		}
 		sys.Lock()
-		sys.metadataMap[bucket] = meta
+		sys.setLocked(bucket, meta)
 		sys.Unlock()
 	}
+}
+
+func (sys *BucketMetadataSys) setLocked(bucket string, meta BucketMetadata) {
+	// Independent JuiceFS gateways do not receive peer metadata notifications.
+	if globalIsJFSGateway {
+		meta.cacheExpiresAt = time.Now().Add(sys.refreshInterval)
+	}
+	sys.metadataMap[bucket] = meta
 }
 
 // Update update bucket metadata for the specified config file.
@@ -413,18 +419,50 @@ func (sys *BucketMetadataSys) GetConfig(bucket string) (BucketMetadata, error) {
 		return NewBucketMetadata(bucket), errInvalidArgument
 	}
 
+	if meta, ok := sys.cachedConfig(bucket); ok {
+		return meta, nil
+	}
+	return sys.loadConfig(GlobalContext, objAPI, bucket)
+}
+
+func (sys *BucketMetadataSys) cachedConfig(bucket string) (BucketMetadata, bool) {
 	sys.RLock()
 	meta, ok := sys.metadataMap[bucket]
 	sys.RUnlock()
-	if ok && (meta.cacheExpiresAt.IsZero() || time.Now().Before(meta.cacheExpiresAt)) {
-		return meta, nil
-	}
-	meta, err := LoadBucketMetadata(GlobalContext, objAPI, bucket)
-	if err != nil {
+	return meta, ok && (meta.cacheExpiresAt.IsZero() || time.Now().Before(meta.cacheExpiresAt))
+}
+
+func (sys *BucketMetadataSys) loadConfig(ctx context.Context, objAPI ObjectLayer, bucket string) (BucketMetadata, error) {
+	if !globalIsJFSGateway {
+		meta, err := LoadBucketMetadata(ctx, objAPI, bucket)
+		if err == nil {
+			sys.Set(bucket, meta)
+		}
 		return meta, err
 	}
-	sys.Set(bucket, meta)
-	return meta, nil
+
+	val, err, _ := sys.refreshGroup.Do(bucket, func() (interface{}, error) {
+		prev, fresh := sys.cachedConfig(bucket)
+		if fresh {
+			return prev, nil
+		}
+		meta, err := LoadBucketMetadata(ctx, objAPI, bucket)
+		if err != nil {
+			return meta, err
+		}
+		sys.Lock()
+		defer sys.Unlock()
+		// A local update may have published a newer policy while we were loading.
+		if current, ok := sys.metadataMap[bucket]; current.cacheExpiresAt != prev.cacheExpiresAt {
+			if !ok {
+				return current, errConfigNotFound
+			}
+			return current, nil
+		}
+		sys.setLocked(bucket, meta)
+		return meta, nil
+	})
+	return val.(BucketMetadata), err
 }
 
 // Init - initializes bucket metadata system for all buckets.
@@ -454,12 +492,8 @@ func (sys *BucketMetadataSys) concurrentLoad(ctx context.Context, buckets []Buck
 				// Ensure heal opts for bucket metadata be deep healed all the time.
 				ScanMode: madmin.HealDeepScan,
 			})
-			meta, err := LoadBucketMetadata(ctx, objAPI, buckets[index].Name)
-			if err != nil {
-				return err
-			}
-			sys.Set(buckets[index].Name, meta)
-			return nil
+			_, err := sys.loadConfig(ctx, objAPI, buckets[index].Name)
+			return err
 		}, index)
 	}
 	for _, err := range g.Wait() {
