@@ -517,14 +517,15 @@ func listIAMConfigItems(ctx context.Context, objAPI ObjectLayer, pathPrefix stri
 	return ch
 }
 
-func (iamOS *IAMObjectStore) watch(ctx context.Context, sys *IAMSys) {
-	// Refresh IAMSys.
-	var interval = globalRefreshIAMInterval
-	if intervalStr := os.Getenv("MINIO_REFRESH_IAM_INTERVAL"); intervalStr != "" {
-		if duration, err := time.ParseDuration(intervalStr); err == nil {
-			interval = duration
-		}
+func refreshIAMInterval() time.Duration {
+	if interval, err := time.ParseDuration(os.Getenv("MINIO_REFRESH_IAM_INTERVAL")); err == nil {
+		return interval
 	}
+	return globalRefreshIAMInterval
+}
+
+func (iamOS *IAMObjectStore) watch(ctx context.Context, sys *IAMSys) {
+	interval := refreshIAMInterval()
 
 	for {
 		time.Sleep(interval)

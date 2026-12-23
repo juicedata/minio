@@ -93,6 +93,7 @@ type BucketMetadata struct {
 	replicationConfig      *replication.Config
 	bucketTargetConfig     *madmin.BucketTargets
 	bucketTargetConfigMeta map[string]string
+	cacheExpiresAt         time.Time `msg:"-"`
 }
 
 // newBucketMetadata creates BucketMetadata with the supplied name and Created to Now.

@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/minio/minio-go/v7/pkg/tags"
 	"github.com/minio/minio/cmd/crypto"
@@ -40,7 +41,8 @@ import (
 // BucketMetadataSys captures all bucket metadata for a given cluster.
 type BucketMetadataSys struct {
 	sync.RWMutex
-	metadataMap map[string]BucketMetadata
+	metadataMap     map[string]BucketMetadata
+	refreshInterval time.Duration
 }
 
 // Remove bucket metadata from memory.
@@ -65,6 +67,10 @@ func (sys *BucketMetadataSys) Set(bucket string, meta BucketMetadata) {
 	}
 
 	if bucket != MinioMetaBucket {
+		// Independent JuiceFS gateways do not receive peer metadata notifications.
+		if globalIsJFSGateway {
+			meta.cacheExpiresAt = time.Now().Add(sys.refreshInterval)
+		}
 		sys.Lock()
 		sys.metadataMap[bucket] = meta
 		sys.Unlock()
@@ -410,16 +416,14 @@ func (sys *BucketMetadataSys) GetConfig(bucket string) (BucketMetadata, error) {
 	sys.RLock()
 	meta, ok := sys.metadataMap[bucket]
 	sys.RUnlock()
-	if ok {
+	if ok && (meta.cacheExpiresAt.IsZero() || time.Now().Before(meta.cacheExpiresAt)) {
 		return meta, nil
 	}
 	meta, err := LoadBucketMetadata(GlobalContext, objAPI, bucket)
 	if err != nil {
 		return meta, err
 	}
-	sys.Lock()
-	sys.metadataMap[bucket] = meta
-	sys.Unlock()
+	sys.Set(bucket, meta)
 	return meta, nil
 }
 
@@ -454,9 +458,7 @@ func (sys *BucketMetadataSys) concurrentLoad(ctx context.Context, buckets []Buck
 			if err != nil {
 				return err
 			}
-			sys.Lock()
-			sys.metadataMap[buckets[index].Name] = meta
-			sys.Unlock()
+			sys.Set(buckets[index].Name, meta)
 			return nil
 		}, index)
 	}
@@ -492,6 +494,7 @@ func (sys *BucketMetadataSys) Reset() {
 // NewBucketMetadataSys - creates new policy system.
 func NewBucketMetadataSys() *BucketMetadataSys {
 	return &BucketMetadataSys{
-		metadataMap: make(map[string]BucketMetadata),
+		metadataMap:     make(map[string]BucketMetadata),
+		refreshInterval: refreshIAMInterval(),
 	}
 }
