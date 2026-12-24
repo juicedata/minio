@@ -18,6 +18,7 @@ package cmd
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"io/ioutil"
@@ -89,6 +90,48 @@ func getAnonWriteOnlyObjectPolicy(bucketName, prefix string) *policy.Policy {
 			policy.NewResourceSet(policy.NewResource(bucketName, prefix)),
 			condition.NewFunctions(),
 		)},
+	}
+}
+
+func TestJFSGatewayBucketPolicyRefresh(t *testing.T) {
+	obj, err := NewFSObjectLayer(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer obj.Shutdown(GlobalContext)
+	defer setObjectLayer(newObjectLayerFn())
+	setObjectLayer(obj)
+
+	t.Setenv("MINIO_REFRESH_IAM_INTERVAL", "1ns")
+	oldJFS := globalIsJFSGateway
+	defer func() { globalIsJFSGateway = oldJFS }()
+	globalIsJFSGateway = true
+	peer := NewBucketMetadataSys()
+
+	const bucket = "test-bucket"
+	if _, err := peer.GetPolicyConfig(bucket); err != (BucketPolicyNotFound{Bucket: bucket}) {
+		t.Fatalf("expected no initial policy, got %v", err)
+	}
+
+	// Simulate policy changes made through another gateway on the shared volume.
+	meta := NewBucketMetadata(bucket)
+	meta.PolicyConfigJSON, err = json.Marshal(getAnonReadOnlyBucketPolicy(bucket))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := meta.Save(GlobalContext, obj); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.GetPolicyConfig(bucket); err != nil {
+		t.Fatalf("peer did not pick up the new policy: %v", err)
+	}
+
+	meta.PolicyConfigJSON = nil
+	if err := meta.Save(GlobalContext, obj); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.GetPolicyConfig(bucket); err != (BucketPolicyNotFound{Bucket: bucket}) {
+		t.Fatalf("expected no policy after deletion, got %v", err)
 	}
 }
 
