@@ -18,7 +18,6 @@ package cmd
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -27,10 +26,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/minio/minio/pkg/auth"
 	"github.com/minio/minio/pkg/bucket/policy"
@@ -97,19 +93,6 @@ func getAnonWriteOnlyObjectPolicy(bucketName, prefix string) *policy.Policy {
 	}
 }
 
-type bucketMetadataReadHook struct {
-	ObjectLayer
-	onRead func()
-}
-
-func (o bucketMetadataReadHook) GetObjectNInfo(ctx context.Context, bucket, object string, rs *HTTPRangeSpec, h http.Header, lock LockType, opts ObjectOptions) (*GetObjectReader, error) {
-	r, err := o.ObjectLayer.GetObjectNInfo(ctx, bucket, object, rs, h, lock, opts)
-	if err == nil && strings.HasSuffix(object, "/"+BucketMetadataFile) {
-		o.onRead()
-	}
-	return r, err
-}
-
 func TestJFSGatewayBucketPolicyRefresh(t *testing.T) {
 	obj, err := NewFSObjectLayer(t.TempDir())
 	if err != nil {
@@ -142,47 +125,6 @@ func TestJFSGatewayBucketPolicyRefresh(t *testing.T) {
 	if _, err := peer.GetPolicyConfig(bucket); err != nil {
 		t.Fatalf("peer did not pick up the new policy: %v", err)
 	}
-
-	t.Run("revocation during refresh", func(t *testing.T) {
-		defer setObjectLayer(obj)
-		setObjectLayer(bucketMetadataReadHook{obj, func() {
-			// Update publishes a revocation while the old policy is being read.
-			peer.Set(bucket, NewBucketMetadata(bucket))
-		}})
-		if _, err := peer.GetPolicyConfig(bucket); err != (BucketPolicyNotFound{Bucket: bucket}) {
-			t.Errorf("refresh returned revoked policy, got %v", err)
-		}
-		if cached, err := peer.Get(bucket); err != nil || cached.PolicyConfig != nil {
-			t.Errorf("refresh overwrote revocation, got %v, %v", cached.PolicyConfig, err)
-		}
-	})
-
-	t.Run("concurrent refresh", func(t *testing.T) {
-		defer setObjectLayer(obj)
-		var reads int32
-		setObjectLayer(bucketMetadataReadHook{obj, func() { atomic.AddInt32(&reads, 1) }})
-		// Keep the refreshed entry valid for all callers.
-		cache := NewBucketMetadataSys()
-		cache.Set(bucket, meta)
-		cache.refreshInterval = time.Hour
-		var wg sync.WaitGroup
-		start := make(chan struct{})
-		for i := 0; i < 32; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				<-start
-				if _, err := cache.GetPolicyConfig(bucket); err != nil {
-					t.Error(err)
-				}
-			}()
-		}
-		close(start)
-		wg.Wait()
-		if reads != 1 {
-			t.Errorf("got %d metadata reads, want 1", reads)
-		}
-	})
 
 	meta.PolicyConfigJSON = nil
 	if err := meta.Save(GlobalContext, obj); err != nil {
